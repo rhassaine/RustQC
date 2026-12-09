@@ -1389,36 +1389,13 @@ fn hash_sequence_encoded(seq: &bam::record::Seq<'_>) -> u128 {
 /// Hash position key matching RSeQC's `fetch_exon` + position key logic.
 /// Uses FNV-1a hashing to avoid string allocation per read.
 fn hash_position_key(chrom: &str, pos: i64, cigar: &bam::record::CigarStringView) -> u64 {
-    use crate::rna::bam::record::Cigar;
-
     let mut h = crate::io::FNV1A_OFFSET;
     crate::io::fnv1a_update(&mut h, chrom.as_bytes());
     crate::io::fnv1a_update(&mut h, &pos.to_le_bytes());
 
-    let mut ref_pos = pos;
-    for op in cigar.iter() {
-        match op {
-            Cigar::Match(len) => {
-                let end = ref_pos + *len as i64;
-                crate::io::fnv1a_update(&mut h, &ref_pos.to_le_bytes());
-                crate::io::fnv1a_update(&mut h, &end.to_le_bytes());
-                ref_pos = end;
-            }
-            Cigar::Del(len) | Cigar::RefSkip(len) => {
-                ref_pos += *len as i64;
-            }
-            Cigar::SoftClip(len) => {
-                // RSeQC bug: S advances reference position
-                ref_pos += *len as i64;
-            }
-            // RSeQC's fetch_exon ignores everything else, including `=` and `X`
-            // (they neither make a block nor advance the reference position).
-            Cigar::Ins(_)
-            | Cigar::HardClip(_)
-            | Cigar::Pad(_)
-            | Cigar::Equal(_)
-            | Cigar::Diff(_) => {}
-        }
+    for (start, end) in common::exon_blocks(pos as u64, cigar.as_ref()) {
+        crate::io::fnv1a_update(&mut h, &(start as i64).to_le_bytes());
+        crate::io::fnv1a_update(&mut h, &(end as i64).to_le_bytes());
     }
 
     h
@@ -1476,9 +1453,9 @@ impl ReadDistAccum {
         self.total_reads += 1;
 
         // Extract exon blocks (RSeQC-compatible: M-only, S advances)
-        let exon_blocks = fetch_exon_blocks_rseqc(record);
+        let cigar = record.cigar();
 
-        for (block_start, block_end) in exon_blocks {
+        for (block_start, block_end) in common::exon_blocks(record.pos() as u64, cigar.as_ref()) {
             self.total_tags += 1;
             let midpoint = block_start + (block_end - block_start) / 2;
 
@@ -1552,24 +1529,41 @@ impl ReadDistAccum {
 // junction_annotation accumulator
 // -------------------------------------------------------------------
 
+/// Compact junction key: `(chromosome id in JuncAnnotAccum::chrom_names, start, end)`.
+type JuncKey = (u32, u64, u64);
+
 /// junction_annotation accumulator — junction classification.
+///
+/// Junctions are keyed by an interned chromosome id instead of an owned
+/// `String`, so the per-event path does not allocate, and each junction is
+/// classified only the first time it is seen. The per-class event counts are
+/// derived from the per-junction counts in [`into_result`](Self::into_result).
 #[derive(Debug, Default)]
 pub struct JuncAnnotAccum {
-    /// Per-junction read counts and classification.
-    pub junction_counts: IndexMap<Junction, (u64, JunctionClass)>,
+    /// Per-junction read counts and classification, in first-seen order.
+    junction_counts: IndexMap<JuncKey, (u64, JunctionClass), rustc_hash::FxBuildHasher>,
+    /// Interned (uppercased) chromosome names; the index is the id used in keys.
+    chrom_names: Vec<String>,
+    /// Chromosome name to id.
+    chrom_ids: FxHashMap<String, u32>,
     /// Total splicing events observed.
     pub total_events: u64,
-    /// Events matching known (annotated) junctions.
-    pub known_events: u64,
-    /// Events with one known and one novel splice site.
-    pub partial_novel_events: u64,
-    /// Events with both splice sites novel.
-    pub complete_novel_events: u64,
     /// Events filtered out (below minimum intron length).
     pub filtered_events: u64,
 }
 
 impl JuncAnnotAccum {
+    /// Id for `chrom`, interning it on first sight (allocates once per chromosome).
+    fn chrom_id(&mut self, chrom: &str) -> u32 {
+        if let Some(&id) = self.chrom_ids.get(chrom) {
+            return id;
+        }
+        let id = self.chrom_names.len() as u32;
+        self.chrom_names.push(chrom.to_string());
+        self.chrom_ids.insert(chrom.to_string(), id);
+        id
+    }
+
     /// Process a single BAM record.
     pub fn process_read(
         &mut self,
@@ -1595,9 +1589,9 @@ impl JuncAnnotAccum {
 
         let start_pos = record.pos() as u64;
         let cigar = record.cigar();
-        let introns = common::fetch_introns(start_pos, cigar.as_ref());
+        let mut chrom_id = None;
 
-        for (intron_start, intron_end) in introns {
+        for (intron_start, intron_end) in common::introns(start_pos, cigar.as_ref()) {
             self.total_events += 1;
 
             let intron_size = intron_end.saturating_sub(intron_start);
@@ -1606,38 +1600,41 @@ impl JuncAnnotAccum {
                 continue;
             }
 
-            let class = classify_junction(chrom_upper, intron_start, intron_end, ref_junctions);
-
-            match class {
-                JunctionClass::Annotated => self.known_events += 1,
-                JunctionClass::PartialNovel => self.partial_novel_events += 1,
-                JunctionClass::CompleteNovel => self.complete_novel_events += 1,
-            }
-
-            let junction = Junction {
-                chrom: chrom_upper.to_string(),
-                intron_start,
-                intron_end,
+            let id = match chrom_id {
+                Some(id) => id,
+                None => {
+                    let id = self.chrom_id(chrom_upper);
+                    chrom_id = Some(id);
+                    id
+                }
             };
             self.junction_counts
-                .entry(junction)
+                .entry((id, intron_start, intron_end))
                 .and_modify(|(c, _)| *c += 1)
-                .or_insert((1, class));
+                .or_insert_with(|| {
+                    (
+                        1,
+                        classify_junction(chrom_upper, intron_start, intron_end, ref_junctions),
+                    )
+                });
         }
     }
 
     /// Merge another accumulator into this one.
     pub fn merge(&mut self, other: JuncAnnotAccum) {
-        for (junction, (count, class)) in other.junction_counts {
+        // Remap the other accumulator's chromosome ids into ours.
+        let remap: Vec<u32> = other
+            .chrom_names
+            .iter()
+            .map(|name| self.chrom_id(name))
+            .collect();
+        for ((chrom, start, end), (count, class)) in other.junction_counts {
             self.junction_counts
-                .entry(junction)
+                .entry((remap[chrom as usize], start, end))
                 .and_modify(|(c, _)| *c += count)
                 .or_insert((count, class));
         }
         self.total_events += other.total_events;
-        self.known_events += other.known_events;
-        self.partial_novel_events += other.partial_novel_events;
-        self.complete_novel_events += other.complete_novel_events;
         self.filtered_events += other.filtered_events;
     }
 }
@@ -1715,9 +1712,8 @@ impl JuncSatAccum {
 
         let start = record.pos() as u64;
         let cigar = record.cigar();
-        let introns = common::fetch_introns(start, cigar.as_ref());
 
-        for (istart, iend) in introns {
+        for (istart, iend) in common::introns(start, cigar.as_ref()) {
             if iend - istart < min_intron {
                 continue;
             }
@@ -1879,13 +1875,13 @@ impl InnerDistAccum {
             // Overlap: upstream enumerates 1-based exon positions from CIGAR M-blocks,
             // then counts those in range (read2_start, read1_end] (1-based).
             // This equals counting 0-based exonic positions in [read2_start, read1_end).
-            let exon_blocks = fetch_exon_blocks_rseqc(record);
+            let cigar = record.cigar();
             let mut overlap_count: i64 = 0;
-            for (ex_start, ex_end) in &exon_blocks {
+            for (ex_start, ex_end) in common::exon_blocks(record.pos() as u64, cigar.as_ref()) {
                 // Exon block is [ex_start, ex_end) in 0-based
                 // Overlap region is [read2_start, read1_end) in 0-based
-                let ov_start = (*ex_start).max(read2_start);
-                let ov_end = (*ex_end).min(read1_end);
+                let ov_start = ex_start.max(read2_start);
+                let ov_end = ex_end.min(read1_end);
                 if ov_start < ov_end {
                     overlap_count += (ov_end - ov_start) as i64;
                 }
@@ -1990,31 +1986,6 @@ fn compute_qalen_and_intron_size(record: &bam::Record) -> (u64, u64) {
         }
     }
     (qalen, intron_size)
-}
-
-/// Extract exon blocks from CIGAR matching RSeQC's `bam_cigar.fetch_exon()`.
-///
-/// Only M (Match) creates blocks. D/N/S advance reference position.
-/// =/X/I/H/P are ignored. The S-advances behavior is an RSeQC bug we replicate.
-fn fetch_exon_blocks_rseqc(record: &bam::Record) -> Vec<(u64, u64)> {
-    let mut exons = Vec::new();
-    let mut chrom_st = record.pos() as u64;
-
-    for op in record.cigar().iter() {
-        use crate::rna::bam::record::Cigar::*;
-        match op {
-            Match(len) => {
-                let start = chrom_st;
-                chrom_st += *len as u64;
-                exons.push((start, chrom_st));
-            }
-            Del(len) | RefSkip(len) => chrom_st += *len as u64,
-            SoftClip(len) => chrom_st += *len as u64, // RSeQC bug
-            _ => {}
-        }
-    }
-
-    exons
 }
 
 // ===================================================================
@@ -2717,11 +2688,20 @@ impl JuncAnnotAccum {
         // Group junctions by chromosome, preserving within-group insertion order.
         let mut per_chrom: std::collections::BTreeMap<usize, Vec<_>> =
             std::collections::BTreeMap::new();
-        for (junction, (count, class)) in self.junction_counts {
-            let idx = chrom_order
-                .get(&junction.chrom)
-                .copied()
-                .unwrap_or(sentinel);
+        let (mut known, mut partial_novel, mut complete_novel) = (0u64, 0u64, 0u64);
+        for ((chrom, intron_start, intron_end), (count, class)) in self.junction_counts {
+            match class {
+                JunctionClass::Annotated => known += count,
+                JunctionClass::PartialNovel => partial_novel += count,
+                JunctionClass::CompleteNovel => complete_novel += count,
+            }
+            let chrom = &self.chrom_names[chrom as usize];
+            let idx = chrom_order.get(chrom).copied().unwrap_or(sentinel);
+            let junction = Junction {
+                chrom: chrom.clone(),
+                intron_start,
+                intron_end,
+            };
             per_chrom
                 .entry(idx)
                 .or_default()
@@ -2737,9 +2717,9 @@ impl JuncAnnotAccum {
         JunctionResults {
             junctions,
             total_events: self.total_events,
-            known_events: self.known_events,
-            partial_novel_events: self.partial_novel_events,
-            complete_novel_events: self.complete_novel_events,
+            known_events: known,
+            partial_novel_events: partial_novel,
+            complete_novel_events: complete_novel,
             filtered_events: self.filtered_events,
         }
     }

@@ -15,7 +15,38 @@ use crate::gtf::Gene;
 // CIGAR intron extraction
 // ===================================================================
 
-/// Extract intron intervals from a CIGAR string.
+/// Iterator over the intron intervals of a CIGAR string (see [`introns`]).
+///
+/// Allocation-free: borrows the CIGAR slice and yields `(start, end)` pairs.
+#[derive(Debug, Clone)]
+pub struct Introns<'a> {
+    ops: std::slice::Iter<'a, crate::rna::bam::record::Cigar>,
+    pos: u64,
+}
+
+impl Iterator for Introns<'_> {
+    type Item = (u64, u64);
+
+    fn next(&mut self) -> Option<(u64, u64)> {
+        use crate::rna::bam::record::Cigar::*;
+        for op in self.ops.by_ref() {
+            match op {
+                Match(len) | Del(len) => self.pos += *len as u64, // M, D: advance
+                RefSkip(len) => {
+                    // N: intron!
+                    let start = self.pos;
+                    self.pos += *len as u64;
+                    return Some((start, self.pos));
+                }
+                // I, S (unlike fetch_exon), H, P, =, X: no position change
+                Ins(_) | SoftClip(_) | HardClip(_) | Pad(_) | Equal(_) | Diff(_) => {}
+            }
+        }
+        None
+    }
+}
+
+/// Iterate over the intron intervals of a CIGAR string without allocating.
 ///
 /// Matches RSeQC's `fetch_intron()` behavior: only CIGAR `N` operations produce
 /// intron intervals. Soft clips do NOT advance position (unlike `fetch_exon()`).
@@ -25,33 +56,63 @@ use crate::gtf::Gene;
 /// # Arguments
 /// * `start_pos` - Alignment start position (0-based, from BAM record).
 /// * `cigar` - CIGAR operations from the BAM record.
-///
-/// # Returns
-/// Vector of `(intron_start, intron_end)` tuples (0-based coordinates).
-pub fn fetch_introns(start_pos: u64, cigar: &[crate::rna::bam::record::Cigar]) -> Vec<(u64, u64)> {
-    use crate::rna::bam::record::Cigar::*;
-
-    let mut pos = start_pos;
-    let mut introns = Vec::new();
-
-    for op in cigar {
-        match op {
-            Match(len) => pos += *len as u64, // M: advance position
-            Ins(_) => {}                      // I: no position change
-            Del(len) => pos += *len as u64,   // D: advance position
-            RefSkip(len) => {
-                // N: intron!
-                let intron_start = pos;
-                let intron_end = pos + *len as u64;
-                introns.push((intron_start, intron_end));
-                pos = intron_end;
-            }
-            SoftClip(_) => {} // S: no position change (unlike fetch_exon)
-            HardClip(_) | Pad(_) | Equal(_) | Diff(_) => {} // ignored entirely
-        }
+pub fn introns(start_pos: u64, cigar: &[crate::rna::bam::record::Cigar]) -> Introns<'_> {
+    Introns {
+        ops: cigar.iter(),
+        pos: start_pos,
     }
+}
 
-    introns
+// ===================================================================
+// CIGAR exon-block walker (RSeQC `fetch_exon`)
+// ===================================================================
+
+/// Iterator over the exon blocks of a CIGAR string (see [`exon_blocks`]).
+///
+/// Allocation-free: borrows the CIGAR slice and yields `(start, end)` pairs.
+#[derive(Debug, Clone)]
+pub struct ExonBlocks<'a> {
+    ops: std::slice::Iter<'a, crate::rna::bam::record::Cigar>,
+    pos: u64,
+}
+
+impl Iterator for ExonBlocks<'_> {
+    type Item = (u64, u64);
+
+    fn next(&mut self) -> Option<(u64, u64)> {
+        use crate::rna::bam::record::Cigar::*;
+        for op in self.ops.by_ref() {
+            match op {
+                Match(len) => {
+                    let start = self.pos;
+                    self.pos += *len as u64;
+                    return Some((start, self.pos));
+                }
+                // D and N advance; S advances too (RSeQC bug we replicate)
+                Del(len) | RefSkip(len) | SoftClip(len) => self.pos += *len as u64,
+                // I, H, P, `=` and `X` neither make a block nor advance
+                Ins(_) | HardClip(_) | Pad(_) | Equal(_) | Diff(_) => {}
+            }
+        }
+        None
+    }
+}
+
+/// Iterate over the exon blocks of a CIGAR string, matching RSeQC 5.0.4
+/// `bam_cigar.fetch_exon()`, without allocating.
+///
+/// Only `M` creates a block (and advances). `D`, `N` and `S` advance the
+/// reference position (the `S` advance is an RSeQC bug that is replicated).
+/// `I`, `H`, `P`, `=` and `X` are ignored.
+///
+/// # Arguments
+/// * `start_pos` - Alignment start position (0-based, from BAM record).
+/// * `cigar` - CIGAR operations from the BAM record.
+pub fn exon_blocks(start_pos: u64, cigar: &[crate::rna::bam::record::Cigar]) -> ExonBlocks<'_> {
+    ExonBlocks {
+        ops: cigar.iter(),
+        pos: start_pos,
+    }
 }
 
 // ===================================================================
@@ -208,50 +269,81 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
-    fn test_fetch_introns_simple() {
+    fn test_exon_blocks_all_ops() {
+        use crate::rna::bam::record::Cigar::*;
+        // 5S 10M 2I 3D 20N 4=  6X 5H 2P 7M: only M makes blocks; S, D, N advance.
+        let cigar = vec![
+            SoftClip(5),
+            Match(10),
+            Ins(2),
+            Del(3),
+            RefSkip(20),
+            Equal(4),
+            Diff(6),
+            HardClip(5),
+            Pad(2),
+            Match(7),
+        ];
+        let blocks: Vec<_> = exon_blocks(100, &cigar).collect();
+        // S advances to 105; M 105..115; D -> 118; N -> 138; M 138..145.
+        assert_eq!(blocks, vec![(105, 115), (138, 145)]);
+        // Introns ignore S and the same =/X/I/H/P ops.
+        let introns: Vec<_> = introns(100, &cigar).collect();
+        assert_eq!(introns, vec![(113, 133)]);
+    }
+
+    #[test]
+    fn test_exon_blocks_empty_and_no_match() {
+        use crate::rna::bam::record::Cigar::*;
+        assert_eq!(exon_blocks(0, &[]).count(), 0);
+        assert_eq!(exon_blocks(0, &[Equal(5), Diff(5)]).count(), 0);
+    }
+
+    #[test]
+    fn test_introns_simple() {
         use crate::rna::bam::record::Cigar::*;
         // 50M500N50M — one intron at position 100+50=150 to 150+500=650
         let cigar = vec![Match(50), RefSkip(500), Match(50)];
-        let introns = fetch_introns(100, &cigar);
+        let introns = introns(100, &cigar).collect::<Vec<_>>();
         assert_eq!(introns.len(), 1);
         assert_eq!(introns[0], (150, 650));
     }
 
     #[test]
-    fn test_fetch_introns_multiple() {
+    fn test_introns_multiple() {
         use crate::rna::bam::record::Cigar::*;
         // 10M500N20M300N10M — two introns
         let cigar = vec![Match(10), RefSkip(500), Match(20), RefSkip(300), Match(10)];
-        let introns = fetch_introns(100, &cigar);
+        let introns = introns(100, &cigar).collect::<Vec<_>>();
         assert_eq!(introns.len(), 2);
         assert_eq!(introns[0], (110, 610));
         assert_eq!(introns[1], (630, 930));
     }
 
     #[test]
-    fn test_fetch_introns_with_deletions() {
+    fn test_introns_with_deletions() {
         use crate::rna::bam::record::Cigar::*;
         // 10M5D10M500N10M
         let cigar = vec![Match(10), Del(5), Match(10), RefSkip(500), Match(10)];
-        let introns = fetch_introns(100, &cigar);
+        let introns = introns(100, &cigar).collect::<Vec<_>>();
         assert_eq!(introns.len(), 1);
         assert_eq!(introns[0], (125, 625)); // 100+10+5+10=125
     }
 
     #[test]
-    fn test_fetch_introns_no_introns() {
+    fn test_introns_no_introns() {
         use crate::rna::bam::record::Cigar::*;
         let cigar = vec![Match(100)];
-        let introns = fetch_introns(100, &cigar);
+        let introns = introns(100, &cigar).collect::<Vec<_>>();
         assert!(introns.is_empty());
     }
 
     #[test]
-    fn test_fetch_introns_soft_clip_no_advance() {
+    fn test_introns_soft_clip_no_advance() {
         use crate::rna::bam::record::Cigar::*;
         // 5S50M500N50M — soft clip should NOT advance position
         let cigar = vec![SoftClip(5), Match(50), RefSkip(500), Match(50)];
-        let introns = fetch_introns(100, &cigar);
+        let introns = introns(100, &cigar).collect::<Vec<_>>();
         assert_eq!(introns.len(), 1);
         assert_eq!(introns[0], (150, 650));
     }
