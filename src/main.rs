@@ -626,6 +626,19 @@ fn run_rna(args: cli::RnaArgs, ui: &Ui) -> Result<()> {
         None
     };
 
+    // Gene counting and Qualimap indexes depend only on the GTF: build them once
+    // here rather than once per input file.
+    let counting_index = rna::dupradar::counting::CountingIndex::new(
+        &genes,
+        &biotype_attribute,
+        config.any_gene_counting_output(),
+    );
+    let qualimap_index = if config.qualimap.enabled {
+        Some(rna::qualimap::QualimapIndex::from_genes(&genes))
+    } else {
+        None
+    };
+
     let chrom_mapping = config.alignment_to_gtf_mapping();
     let chrom_prefix = config.chromosome_prefix().map(|s| s.to_owned());
 
@@ -691,7 +704,6 @@ fn run_rna(args: cli::RnaArgs, ui: &Ui) -> Result<()> {
         reference: args.reference.as_deref(),
         skip_dup_check: args.skip_dup_check,
         config: &config,
-        biotype_attribute: &biotype_attribute,
         biotype_in_gtf,
         command_line: &command_line,
         gene_model: gene_model.as_ref(),
@@ -728,6 +740,8 @@ fn run_rna(args: cli::RnaArgs, ui: &Ui) -> Result<()> {
         gtf_path,
         sample_name_override: effective_sample_name,
         gene_body_index: gene_body_index.as_ref(),
+        counting_index: &counting_index,
+        qualimap_index: qualimap_index.as_ref(),
     };
 
     // Step 2: Process all alignment files (in parallel when multiple)
@@ -926,8 +940,6 @@ struct SharedParams<'a> {
     skip_dup_check: bool,
     /// Configuration for conditional outputs.
     config: &'a config::RnaConfig,
-    /// GTF attribute name for biotype counting.
-    biotype_attribute: &'a str,
     /// Whether the biotype attribute was found in the GTF.
     biotype_in_gtf: bool,
     /// Reconstructed command line for featureCounts header.
@@ -980,6 +992,10 @@ struct SharedParams<'a> {
     gtf_path: &'a str,
     /// Pre-built sampled positions for gene body coverage (from GTF).
     gene_body_index: Option<&'a rna::rseqc::gene_body_coverage::GeneBodyIndex>,
+    /// Gene interner, exon interval index and biotype table for counting (from GTF).
+    counting_index: &'a rna::dupradar::counting::CountingIndex,
+    /// Qualimap exon index (from GTF; `None` when Qualimap is not run).
+    qualimap_index: Option<&'a rna::qualimap::QualimapIndex>,
 }
 
 // ============================================================================
@@ -1218,13 +1234,6 @@ fn process_single_bam(
         || rseqc_config.gene_body_coverage_enabled
         || rseqc_config.read_gc_enabled;
 
-    // === Build Qualimap exon index (if enabled) ===
-    let qualimap_index = if params.config.qualimap.enabled {
-        Some(rna::qualimap::QualimapIndex::from_genes(genes))
-    } else {
-        None
-    };
-
     // === dupRadar counting ===
     let count_genes = config.any_gene_counting_output();
     ui.blank();
@@ -1233,7 +1242,7 @@ fn process_single_bam(
     let count_start = Instant::now();
     let mut count_result = rna::dupradar::counting::count_reads(
         bam_path,
-        genes,
+        params.counting_index,
         params.stranded,
         params.paired,
         threads,
@@ -1241,8 +1250,6 @@ fn process_single_bam(
         params.chrom_prefix,
         params.reference,
         params.skip_dup_check || !config.any_dupradar_output(),
-        count_genes,
-        params.biotype_attribute,
         if any_rseqc_enabled {
             Some(&rseqc_config)
         } else {
@@ -1253,7 +1260,7 @@ fn process_single_bam(
         } else {
             None
         },
-        qualimap_index.as_ref(),
+        params.qualimap_index,
         config.bigwig.enabled.then_some(&config.bigwig),
         config.cram_tags_for_counting(),
         rna::dupradar::counting::FeatureCountsOptions {
@@ -1625,7 +1632,7 @@ fn process_single_bam(
         }
     }
     // === Qualimap RNA-Seq QC output ===
-    if let (Some(ref qm_result), Some(ref qm_index)) = (&count_result.qualimap, &qualimap_index) {
+    if let (Some(ref qm_result), Some(qm_index)) = (&count_result.qualimap, params.qualimap_index) {
         let qm_dir = if params.flat_output {
             outdir.to_path_buf()
         } else {

@@ -1444,19 +1444,102 @@ fn sample_infer_experiment(
     Ok(accum)
 }
 
+/// The gene annotation structures `count_reads` needs: the gene ID interner,
+/// the per-chromosome exon interval index and the gene → biotype table.
+///
+/// They depend only on the GTF, the biotype attribute and whether gene
+/// counting runs, so they are built once per run and shared by every input
+/// file instead of being rebuilt for each one.
+pub struct CountingIndex {
+    interner: GeneIdInterner,
+    /// Exon interval trees per chromosome; empty when gene counting is off.
+    index: FxHashMap<String, ChromIndex>,
+    /// Biotype index of each gene (`u16::MAX` when it has no biotype).
+    gene_to_biotype: Vec<u16>,
+    biotype_names: Vec<String>,
+    count_genes: bool,
+    /// First 5 annotated chromosomes in GTF order (not the index's hash
+    /// order), for the error message when no read is assigned.
+    first_gtf_chroms: Vec<String>,
+}
+
+impl CountingIndex {
+    /// Build the index. With `count_genes` false, gene overlap, featureCounts /
+    /// dupRadar counting and mate pairing are skipped, so no interval index is
+    /// built.
+    pub fn new(genes: &IndexMap<String, Gene>, biotype_attribute: &str, count_genes: bool) -> Self {
+        // Gene ID interner for allocation-free lookups in the hot loop
+        let interner = GeneIdInterner::from_genes(genes);
+
+        // Spatial index (uses interned gene indices)
+        let index = if count_genes {
+            build_index(genes, &interner)
+        } else {
+            FxHashMap::default()
+        };
+
+        // gene_idx → biotype_idx lookup for biotype-level featureCounts counting.
+        // When featureCounts runs with `-g <biotype_attribute>`, exons are grouped by
+        // their biotype into mega-features. Reads overlapping two genes of the SAME
+        // biotype are "Assigned" (not ambiguous), because they map to one biotype
+        // meta-feature. A compact lookup table from gene_idx to biotype_idx lets the
+        // hot path classify reads at the biotype level without string ops.
+        let mut biotype_names: Vec<String> = Vec::new();
+        let mut biotype_name_to_idx: HashMap<String, u16> = HashMap::new();
+        let gene_to_biotype: Vec<u16> = genes
+            .values()
+            .map(|gene| {
+                if let Some(bt) = gene.attributes.get(biotype_attribute) {
+                    let next_idx = biotype_names.len() as u16;
+                    *biotype_name_to_idx.entry(bt.clone()).or_insert_with(|| {
+                        biotype_names.push(bt.clone());
+                        next_idx
+                    })
+                } else {
+                    u16::MAX // unknown biotype
+                }
+            })
+            .collect();
+
+        let mut first_gtf_chroms: Vec<String> = Vec::with_capacity(5);
+        for exon in genes.values().flat_map(|g| g.exons.iter()) {
+            if first_gtf_chroms.len() == 5 {
+                break;
+            }
+            if !first_gtf_chroms.contains(&exon.chrom) {
+                first_gtf_chroms.push(exon.chrom.clone());
+            }
+        }
+
+        Self {
+            interner,
+            index,
+            gene_to_biotype,
+            biotype_names,
+            count_genes,
+            first_gtf_chroms,
+        }
+    }
+}
+
+/// Read one alignment file in a single pass: count reads against the genes for
+/// dupRadar and featureCounts, and feed every enabled RSeQC, Qualimap and
+/// bigWig accumulator.
+///
+/// # Arguments
+/// * `bam_path` - BAM/CRAM/SAM file to read (BAM and CRAM need
 ///   an index for `threads > 1`; SAM files always use single-threaded mode)
-/// * `genes` - Gene annotation map from GTF parsing
+/// * `counting_index` - Gene annotation structures from [`CountingIndex::new`],
+///   shared by every input of the run
 /// * `stranded` - Library strandedness (unstranded, forward, or reverse)
 /// * `paired` - Whether the library is paired-end
 /// * `threads` - Number of threads for alignment processing
 /// * `reference` - Optional path to reference FASTA (required for CRAM files)
 /// * `skip_dup_check` - If true, skip duplicate-flag validation
-/// * `count_genes` - If false, skip gene overlap, featureCounts / dupRadar
-///   counting and mate pairing; only the other accumulators run
 #[allow(clippy::too_many_arguments)]
 pub fn count_reads(
     bam_path: &str,
-    genes: &IndexMap<String, Gene>,
+    counting_index: &CountingIndex,
     stranded: Strandedness,
     paired: bool,
     threads: usize,
@@ -1464,8 +1547,6 @@ pub fn count_reads(
     chrom_prefix: Option<&str>,
     reference: Option<&str>,
     skip_dup_check: bool,
-    count_genes: bool,
-    biotype_attribute: &str,
     rseqc_config: Option<&RseqcConfig>,
     rseqc_annotations: Option<&RseqcAnnotations>,
     qualimap_index: Option<&crate::rna::qualimap::QualimapIndex>,
@@ -1474,15 +1555,15 @@ pub fn count_reads(
     fc_options: FeatureCountsOptions,
     progress: Option<&ProgressBar>,
 ) -> Result<CountResult> {
-    // Build gene ID interner for allocation-free lookups in the hot loop
-    let interner = GeneIdInterner::from_genes(genes);
-
-    // Build spatial index (uses interned gene indices)
-    let index = if count_genes {
-        build_index(genes, &interner)
-    } else {
-        FxHashMap::default()
-    };
+    let CountingIndex {
+        interner,
+        index,
+        gene_to_biotype,
+        biotype_names,
+        count_genes,
+        ..
+    } = counting_index;
+    let count_genes = *count_genes;
 
     // Get chromosome names from header using a temporary reader.
     let (tid_to_name, tid_to_len): (Vec<String>, Vec<u64>) = {
@@ -1557,28 +1638,6 @@ pub fn count_reads(
         );
     }
 
-    // Build gene_idx → biotype_idx lookup for biotype-level featureCounts counting.
-    // When featureCounts runs with `-g <biotype_attribute>`, exons are grouped by
-    // their biotype into mega-features. Reads overlapping two genes of the SAME
-    // biotype are "Assigned" (not ambiguous), because they map to one biotype
-    // meta-feature. We build a compact lookup table from gene_idx to biotype_idx
-    // so the hot path can classify reads at the biotype level without string ops.
-    let mut biotype_names: Vec<String> = Vec::new();
-    let mut biotype_name_to_idx: HashMap<String, u16> = HashMap::new();
-    let gene_to_biotype: Vec<u16> = genes
-        .values()
-        .map(|gene| {
-            if let Some(bt) = gene.attributes.get(biotype_attribute) {
-                let next_idx = biotype_names.len() as u16;
-                *biotype_name_to_idx.entry(bt.clone()).or_insert_with(|| {
-                    biotype_names.push(bt.clone());
-                    next_idx
-                })
-            } else {
-                u16::MAX // unknown biotype
-            }
-        })
-        .collect();
     let num_biotypes = biotype_names.len();
 
     let (mut merged, mut merged_rseqc) = if use_parallel {
@@ -1669,11 +1728,11 @@ pub fn count_reads(
         let batch_resources = BatchResources {
             tid_to_name: &tid_to_name,
             tid_to_len: &tid_to_len,
-            index: &index,
+            index,
             num_genes: interner.len(),
             chrom_mapping,
             chrom_prefix,
-            gene_to_biotype: &gene_to_biotype,
+            gene_to_biotype,
             num_biotypes,
             qualimap_index,
             bigwig,
@@ -1828,11 +1887,11 @@ pub fn count_reads(
             process_counting_record(
                 &record,
                 &mut result,
-                &index,
+                index,
                 chrom,
                 stranded,
                 paired,
-                &gene_to_biotype,
+                gene_to_biotype,
                 fc_options,
                 &mut aligned_blocks_buf,
                 &mut gene_hits,
@@ -1920,16 +1979,7 @@ pub fn count_reads(
             );
         }
         let bam_chroms: Vec<&str> = tid_to_name.iter().take(5).map(|s| s.as_str()).collect();
-        // First 5 annotated chromosomes in GTF order (not the index's hash order).
-        let mut gtf_chroms: Vec<&str> = Vec::with_capacity(5);
-        for exon in genes.values().flat_map(|g| g.exons.iter()) {
-            if gtf_chroms.len() == 5 {
-                break;
-            }
-            if !gtf_chroms.contains(&exon.chrom.as_str()) {
-                gtf_chroms.push(exon.chrom.as_str());
-            }
-        }
+        let gtf_chroms = &counting_index.first_gtf_chroms;
         // An empty annotation index is not a naming mismatch — there is nothing
         // on the GTF side to match against. Say so instead of suggesting a
         // chromosome_mapping that cannot possibly help.
@@ -1998,7 +2048,7 @@ pub fn count_reads(
         fc_singleton: merged.fc_singleton,
         fc_chimera: merged.fc_chimera,
         biotype_reads: merged.biotype_reads,
-        biotype_names,
+        biotype_names: biotype_names.clone(),
         fc_biotype_assigned: merged.fc_biotype_assigned,
         fc_biotype_ambiguous: merged.fc_biotype_ambiguous,
         fc_biotype_no_features: merged.fc_biotype_no_features,
