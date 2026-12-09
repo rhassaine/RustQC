@@ -1056,6 +1056,28 @@ fn process_counting_record(
     }
 }
 
+/// The progress message is updated every `PROGRESS_STEP_READS` reads.
+const PROGRESS_STEP_READS: u64 = 500_000;
+/// Parallel workers add their read counts to the shared progress counter in
+/// chunks of this size rather than once per read.
+const PROGRESS_FLUSH_READS: u64 = 65_536;
+
+/// Add `reads` to the shared progress counter and update the progress message
+/// when the total crosses a multiple of `PROGRESS_STEP_READS`.
+fn report_progress(counter: &AtomicU64, reads: u64, progress: Option<&ProgressBar>) {
+    if reads == 0 {
+        return;
+    }
+    let before = counter.fetch_add(reads, Ordering::Relaxed);
+    let after = before + reads;
+    if after / PROGRESS_STEP_READS > before / PROGRESS_STEP_READS {
+        if let Some(pb) = progress {
+            let shown = after / PROGRESS_STEP_READS * PROGRESS_STEP_READS;
+            pb.set_message(format!("{} reads processed", format_count(shown)));
+        }
+    }
+}
+
 /// Knobs controlling how a chromosome batch is read and counted.
 ///
 /// Holds scalars and the alignment file path that don't change between batches
@@ -1161,6 +1183,7 @@ fn process_chromosome_batch(
     let mut gene_hits: Vec<GeneIdx> = Vec::new();
     let mut biotype_hits_buf: Vec<u16> = Vec::new();
     let mut record = bam::Record::new();
+    let mut unreported_reads: u64 = 0;
 
     for &tid in tids {
         // Seek to this chromosome
@@ -1171,12 +1194,12 @@ fn process_chromosome_batch(
             read_result.context("Error reading alignment record")?;
             result.total_reads += 1;
 
-            // Periodic progress update (approximate, using atomic counter)
-            let prev = global_read_counter.fetch_add(1, Ordering::Relaxed);
-            if (prev + 1).is_multiple_of(500_000) {
-                if let Some(pb) = progress {
-                    pb.set_message(format!("{} reads processed", format_count(prev + 1)));
-                }
+            // Periodic progress update: count locally and add to the shared
+            // total in chunks, so workers don't contend on one atomic per read.
+            unreported_reads += 1;
+            if unreported_reads == PROGRESS_FLUSH_READS {
+                report_progress(global_read_counter, unreported_reads, progress);
+                unreported_reads = 0;
             }
 
             // --- RSeQC per-read dispatch (before counting filters) ---
@@ -1246,6 +1269,8 @@ fn process_chromosome_batch(
             );
         }
     }
+
+    report_progress(global_read_counter, unreported_reads, progress);
 
     if sweep_unmapped {
         bam.fetch(FetchDefinition::Unmapped)
@@ -1783,7 +1808,6 @@ pub fn count_reads(
         //
         // Process all reads sequentially through a single pass over the alignment file.
         // This avoids the need for an index file.
-        let global_read_counter = AtomicU64::new(0);
         let mut result = ChromResult::new(interner.len(), num_biotypes);
         let mut rseqc_accums: Option<RseqcAccumulators> =
             rseqc_config.map(|cfg| RseqcAccumulators::new(cfg, rseqc_annotations));
@@ -1822,10 +1846,12 @@ pub fn count_reads(
             read_result.context("Error reading alignment record")?;
             result.total_reads += 1;
 
-            let prev = global_read_counter.fetch_add(1, Ordering::Relaxed);
-            if (prev + 1).is_multiple_of(500_000) {
+            if result.total_reads.is_multiple_of(PROGRESS_STEP_READS) {
                 if let Some(pb) = progress {
-                    pb.set_message(format!("{} reads processed", format_count(prev + 1)));
+                    pb.set_message(format!(
+                        "{} reads processed",
+                        format_count(result.total_reads)
+                    ));
                 }
             }
 
