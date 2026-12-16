@@ -2963,8 +2963,8 @@ fn normalise_for_thread_compare(bytes: &[u8], dir: &Path) -> Vec<u8> {
 
 /// Run the default tool set at `--threads 1` and `--threads 3` and require every
 /// output file to be byte-identical (after `normalise_for_thread_compare`).
-fn assert_thread_invariant(label: &str, input: &str, extra: &[&str]) {
-    let mut args = vec!["--gtf", "tests/data/test.gtf"];
+fn assert_thread_invariant(label: &str, input: &str, gtf: &str, extra: &[&str]) {
+    let mut args = vec!["--gtf", gtf];
     args.extend_from_slice(extra);
     let mut dirs = Vec::new();
     for t in ["1", "3"] {
@@ -3001,12 +3001,21 @@ fn assert_thread_invariant(label: &str, input: &str, extra: &[&str]) {
 
 #[test]
 fn test_all_outputs_identical_across_thread_counts() {
-    assert_thread_invariant("thr-single", "tests/data/test.bam", &[]);
+    assert_thread_invariant("thr-single", "tests/data/test.bam", "tests/data/test.gtf", &[]);
     // Unmarked BAM: dupRadar sees no duplicates, so the check is skipped.
     assert_thread_invariant(
         "thr-nodup",
         "tests/data/test_nodup.bam",
+        "tests/data/test.gtf",
         &["--skip-dup-check"],
+    );
+    // Reads without qualities (#259), overlapping mates and the shared TIN/geneBody pileup
+    // (#246, #250): the paths most likely to depend on how chromosomes are split between workers.
+    assert_thread_invariant(
+        "thr-genebody",
+        "tests/data/gene_body_pileup/gene_body_pileup.bam",
+        "tests/data/gene_body_pileup/gene_body_pileup.gtf",
+        &["-p", "--skip-dup-check"],
     );
 }
 
