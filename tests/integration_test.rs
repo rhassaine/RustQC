@@ -3001,7 +3001,12 @@ fn assert_thread_invariant(label: &str, input: &str, gtf: &str, extra: &[&str]) 
 
 #[test]
 fn test_all_outputs_identical_across_thread_counts() {
-    assert_thread_invariant("thr-single", "tests/data/test.bam", "tests/data/test.gtf", &[]);
+    assert_thread_invariant(
+        "thr-single",
+        "tests/data/test.bam",
+        "tests/data/test.gtf",
+        &[],
+    );
     // Unmarked BAM: dupRadar sees no duplicates, so the check is skipped.
     assert_thread_invariant(
         "thr-nodup",
