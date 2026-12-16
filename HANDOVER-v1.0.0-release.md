@@ -102,18 +102,34 @@ box in #270 is ticked when it lands. **Ask the user before starting each one.**
   Optional footnote: the full-size check shards `tin.py` and `geneBody_coverage.py` over BED
   shards, which cuts their wall time but not their CPU time. Benchmark mode does not shard,
   because nf-core/rnaseq runs each as one process.
+  - **Started 2026-12-16:** benchmark mode, 4 repeats per arm in parallel, on Google Batch
+    (`n2d-highmem-16`, AMD Milan, local SSD, standard VMs), RustQC-benchmarks `9aec274`, RustQC
+    `:dev` `sha256:0c7cc516…` (upstream `main` `09b8512`: the same Rust code as `release/v1.0.0`,
+    which differs only in changelog, version and docs). Ask the user for the report location.
+    The first attempt on `n2d-standard-16` failed: `RSEQC_TIN` asks for 72 GB.
+  - The GM12878 REP1 BAM is aligned to **GRCh37** (iGenomes Ensembl 75 `genes.gtf`, 63,677
+    genes), not GRCh38 as #227 says. State the build with the new figures.
 - [ ] **#271**: add the gene_body fixture to the `--threads` invariance integration test (#257
   only uses `test.bam`). That fixture covers reads without qualities (#259), the shared TIN and
   geneBody pileup (#246) and the parallel merge (#250), which are the paths most likely to drift
-  with the thread count.
+  with the thread count. **Ready:** fork branch `rhassaine/RustQC:test/threads-gene-body-fixture`
+  (`e376071`, says `Closes #271`); `cargo fmt --check`, clippy and `cargo test --release` passed
+  on it. Only the PR is left.
 - [ ] **#261**: the YAML swap above.
 - [ ] **RustQC-benchmarks#85**: move the release-regression baseline from v0.2.1 to v1.0.0. Most
-  `accepted_differences` entries describe 1.0 changes and can go.
+  `accepted_differences` entries describe 1.0 changes and can go. **Drafted:** fork branch
+  `rhassaine/RustQC-benchmarks:feat/baseline-v1.0.0` (`bb9b6ab`, on top of the #86 branch below):
+  `baseline_image: ghcr.io/seqeralabs/rustqc:v1.0.0`, `accepted_differences: []`. It cannot run
+  until the v1.0.0 image exists. An empty list is safe: `selfCheck` then tries no file and passes.
+  But `assertBaselineVersion` fails if the current and baseline runs use the same binary, so CI
+  must keep testing `:dev` (see RustQC-benchmarks `RELEASE-1.0.0-FINDINGS.md`, item 2).
 - [ ] **RustQC-benchmarks#86**: test strength, part 2. Option coverage for `--tools`,
   `--flat-output`, a config file, several BAMs and `--biotype-attribute`; narrow each
   `accepted_differences` entry to the lines it accepts; stop skipping the junction_annotation
-  files under `chromosome_mapping` now that #265 has merged. Work in progress is on the fork branch
-  `rhassaine/RustQC-benchmarks:feat/test-strength-2`. Best done together with #85.
+  files under `chromosome_mapping` now that #265 has merged. **Use the fork branch
+  `rhassaine/RustQC-benchmarks:feat/test-strength-2-rebased`** (`30436cb`), which is
+  `feat/test-strength-2` rebased onto `main` (`9aec274`), with the #266 preseq entry narrowed to
+  the value rows. Fork CI (`test_mode=all`) passed on it. Best done together with #85.
 
 Cleanup after the tag (ask first): the cloud-storage run cache from the full-size runs is kept
 until v1.0.0 is tagged, then can go. Ask the user where it is.
