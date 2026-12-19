@@ -1679,13 +1679,6 @@ pub fn count_reads(
             sweep_worker
         );
 
-        // Configure rayon thread pool
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(num_workers)
-            .stack_size(crate::rna::bam::READER_THREAD_STACK_SIZE)
-            .build()
-            .context("Failed to build rayon thread pool")?;
-
         // Global read counter for progress logging across threads
         let global_read_counter = AtomicU64::new(0);
 
@@ -1707,8 +1700,8 @@ pub fn count_reads(
             .unwrap_or(0);
 
         // Process chromosome batches in parallel
-        let results: Vec<Result<(ChromResult, Option<RseqcAccumulators>)>> = pool.install(|| {
-            batches
+        crate::io::with_pool(num_workers, || -> Result<_> {
+            let results: Vec<Result<(ChromResult, Option<RseqcAccumulators>)>> = batches
                 .par_iter()
                 .enumerate()
                 .map(|(worker, batch)| {
@@ -1739,15 +1732,13 @@ pub fn count_reads(
                         worker == sweep_worker,
                     )
                 })
-                .collect()
-        });
+                .collect();
 
-        // Merge all chromosome results (both dupRadar and RSeQC), one worker
-        // at a time into the running total, which keeps each hash-map merge a
-        // small map into a large one. Within each step, the gene counts and
-        // the RSeQC accumulators (and the RSeQC tools among themselves) are
-        // merged concurrently.
-        pool.install(|| -> Result<_> {
+            // Merge all chromosome results (both dupRadar and RSeQC), one worker
+            // at a time into the running total, which keeps each hash-map merge a
+            // small map into a large one. Within each step, the gene counts and
+            // the RSeQC accumulators (and the RSeQC tools among themselves) are
+            // merged concurrently.
             let mut merged = ChromResult::new(interner.len(), num_biotypes);
             let mut merged_rseqc: Option<RseqcAccumulators> =
                 rseqc_config.map(|cfg| RseqcAccumulators::new(cfg, rseqc_annotations));
@@ -1763,7 +1754,8 @@ pub fn count_reads(
                 );
             }
             Ok((merged, merged_rseqc))
-        })?
+        })
+        .context("Failed to build rayon thread pool")??
     } else {
         // --- Single-threaded fallback (no index or threads=1) ---
         //

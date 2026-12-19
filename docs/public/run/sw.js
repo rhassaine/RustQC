@@ -14,8 +14,7 @@ self.addEventListener('fetch', (event) => {
       const headers = new Headers(response.headers);
       headers.set('Cross-Origin-Opener-Policy', 'same-origin');
       // require-corp, not credentialless: Safari supports only require-corp.
-      // The page's own files are same-origin, and its one cross-origin
-      // request, the example download, is a CORS fetch, which this allows.
+      // Everything the page loads is same-origin, so it needs no CORP header.
       headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
       return new Response(response.body, {
         status: response.status,
